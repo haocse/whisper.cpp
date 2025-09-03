@@ -13,6 +13,148 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <fcntl.h>
+
+class audio_network {
+public:
+    audio_network(int len_ms) : m_len_ms(len_ms), m_socket_fd(-1), m_running(false) {}
+    
+    ~audio_network() {
+        if (m_socket_fd >= 0) {
+            close(m_socket_fd);
+        }
+    }
+    
+    bool init(const std::string& host, int port, int sample_rate) {
+        m_sample_rate = sample_rate;
+        m_samples_per_ms = sample_rate / 1000.0f;
+        
+        m_socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (m_socket_fd < 0) {
+            fprintf(stderr, "Failed to create socket\n");
+            return false;
+        }
+        
+        // Set socket to non-blocking
+        int flags = fcntl(m_socket_fd, F_GETFL, 0);
+        fcntl(m_socket_fd, F_SETFL, flags | O_NONBLOCK);
+        
+        struct sockaddr_in addr;
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) <= 0) {
+            fprintf(stderr, "Invalid address: %s\n", host.c_str());
+            close(m_socket_fd);
+            m_socket_fd = -1;
+            return false;
+        }
+        
+        if (bind(m_socket_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+            fprintf(stderr, "Failed to bind socket to %s:%d\n", host.c_str(), port);
+            close(m_socket_fd);
+            m_socket_fd = -1;
+            return false;
+        }
+        
+        m_audio.resize(m_len_ms * m_samples_per_ms);
+        
+        fprintf(stderr, "Listening for audio on %s:%d (expecting 16kHz float32 PCM data)\n", host.c_str(), port);
+        return true;
+    }
+    
+    bool resume() {
+        m_running = true;
+        return true;
+    }
+    
+    bool pause() {
+        m_running = false;
+        return true;
+    }
+    
+    bool clear() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_audio_pos = 0;
+        m_audio_len = 0;
+        return true;
+    }
+    
+    void get(int ms, std::vector<float>& audio) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        
+        // Receive audio data from network
+        receive_audio_data();
+        
+        const int n_samples = ms * m_samples_per_ms;
+        audio.resize(n_samples);
+        
+        static int get_calls = 0;
+        get_calls++;
+        if (get_calls % 50 == 0) {
+            fprintf(stderr, "Network: get() called %d times, buffer has %zu samples\n", get_calls, m_audio_len);
+        }
+        
+        if (m_audio_len < n_samples) {
+            // Not enough audio data, fill with zeros
+            std::fill(audio.begin(), audio.end(), 0.0f);
+            return;
+        }
+        
+        // Copy the most recent audio data
+        const size_t start_pos = (m_audio_pos + m_audio.size() - n_samples) % m_audio.size();
+        
+        for (int i = 0; i < n_samples; ++i) {
+            audio[i] = m_audio[(start_pos + i) % m_audio.size()];
+        }
+    }
+    
+private:
+    void receive_audio_data() {
+        if (!m_running || m_socket_fd < 0) return;
+        
+        uint8_t buffer[4096];
+        ssize_t bytes_received;
+        static int total_packets = 0;
+        static int total_bytes = 0;
+        
+        while ((bytes_received = recv(m_socket_fd, buffer, sizeof(buffer), 0)) > 0) {
+            total_packets++;
+            total_bytes += bytes_received;
+            
+            if (total_packets % 100 == 0) {
+                fprintf(stderr, "Network: received %d packets, %d bytes total\n", total_packets, total_bytes);
+            }
+            
+            // Expecting float32 PCM data (4 bytes per sample)
+            const int n_samples = bytes_received / sizeof(float);
+            const float* samples = reinterpret_cast<const float*>(buffer);
+            
+            for (int i = 0; i < n_samples; ++i) {
+                m_audio[m_audio_pos] = samples[i];
+                m_audio_pos = (m_audio_pos + 1) % m_audio.size();
+                if (m_audio_len < m_audio.size()) {
+                    m_audio_len++;
+                }
+            }
+        }
+    }
+    
+    int m_socket_fd;
+    int m_len_ms;
+    int m_sample_rate;
+    float m_samples_per_ms;
+    
+    std::atomic_bool m_running;
+    std::mutex m_mutex;
+    
+    std::vector<float> m_audio;
+    size_t m_audio_pos = 0;
+    size_t m_audio_len = 0;
+};
 
 // command-line parameters
 struct whisper_params {
@@ -21,6 +163,9 @@ struct whisper_params {
     int32_t length_ms  = 10000;
     int32_t keep_ms    = 200;
     int32_t capture_id = -1;
+    int32_t socket_port = 12345;
+    std::string socket_host = "0.0.0.0";
+    bool use_network = false;
     int32_t max_tokens = 32;
     int32_t audio_ctx  = 0;
     int32_t beam_size  = -1;
@@ -58,6 +203,9 @@ static bool whisper_params_parse(int argc, char ** argv, whisper_params & params
         else if (                  arg == "--length")        { params.length_ms     = std::stoi(argv[++i]); }
         else if (                  arg == "--keep")          { params.keep_ms       = std::stoi(argv[++i]); }
         else if (arg == "-c"    || arg == "--capture")       { params.capture_id    = std::stoi(argv[++i]); }
+        else if (arg == "-p"    || arg == "--port")          { params.socket_port   = std::stoi(argv[++i]); params.use_network = true; }
+        else if (arg == "-host"  || arg == "--host")          { params.socket_host   = argv[++i]; params.use_network = true; }
+        else if (arg == "-net"   || arg == "--network")       { params.use_network   = true; }
         else if (arg == "-mt"   || arg == "--max-tokens")    { params.max_tokens    = std::stoi(argv[++i]); }
         else if (arg == "-ac"   || arg == "--audio-ctx")     { params.audio_ctx     = std::stoi(argv[++i]); }
         else if (arg == "-bs"   || arg == "--beam-size")     { params.beam_size     = std::stoi(argv[++i]); }
@@ -96,6 +244,9 @@ void whisper_print_usage(int /*argc*/, char ** argv, const whisper_params & para
     fprintf(stderr, "            --length N      [%-7d] audio length in milliseconds\n",                   params.length_ms);
     fprintf(stderr, "            --keep N        [%-7d] audio to keep from previous step in ms\n",         params.keep_ms);
     fprintf(stderr, "  -c ID,    --capture ID    [%-7d] capture device ID\n",                              params.capture_id);
+    fprintf(stderr, "  -p PORT,  --port PORT     [%-7d] network socket port (enables network mode)\n",           params.socket_port);
+    fprintf(stderr, "  --host HOST              [%-7s] network socket host (default: 0.0.0.0)\n",               params.socket_host.c_str());
+    fprintf(stderr, "  -net,     --network       [%-7s] enable network socket mode\n",                          params.use_network ? "true" : "false");
     fprintf(stderr, "  -mt N,    --max-tokens N  [%-7d] maximum number of tokens per audio chunk\n",       params.max_tokens);
     fprintf(stderr, "  -ac N,    --audio-ctx N   [%-7d] audio context size (0 - all)\n",                   params.audio_ctx);
     fprintf(stderr, "  -bs N,    --beam-size N   [%-7d] beam size for beam search\n",                      params.beam_size);
@@ -141,14 +292,26 @@ int main(int argc, char ** argv) {
     params.max_tokens     = 0;
 
     // init audio
-
-    audio_async audio(params.length_ms);
-    if (!audio.init(params.capture_id, WHISPER_SAMPLE_RATE)) {
-        fprintf(stderr, "%s: audio.init() failed!\n", __func__);
-        return 1;
+    audio_async* audio_sdl = nullptr;
+    audio_network* audio_net = nullptr;
+    
+    if (params.use_network) {
+        audio_net = new audio_network(params.length_ms);
+        if (!audio_net->init(params.socket_host, params.socket_port, WHISPER_SAMPLE_RATE)) {
+            fprintf(stderr, "%s: network audio init failed!\n", __func__);
+            delete audio_net;
+            return 1;
+        }
+        audio_net->resume();
+    } else {
+        audio_sdl = new audio_async(params.length_ms);
+        if (!audio_sdl->init(params.capture_id, WHISPER_SAMPLE_RATE)) {
+            fprintf(stderr, "%s: SDL audio init failed!\n", __func__);
+            delete audio_sdl;
+            return 1;
+        }
+        audio_sdl->resume();
     }
-
-    audio.resume();
 
     // whisper init
     if (params.language != "auto" && whisper_lang_id(params.language.c_str()) == -1){
@@ -255,16 +418,28 @@ int main(int argc, char ** argv) {
                 if (!is_running) {
                     break;
                 }
-                audio.get(params.step_ms, pcmf32_new);
+                if (params.use_network) {
+                    audio_net->get(params.step_ms, pcmf32_new);
+                } else {
+                    audio_sdl->get(params.step_ms, pcmf32_new);
+                }
 
                 if ((int) pcmf32_new.size() > 2*n_samples_step) {
                     fprintf(stderr, "\n\n%s: WARNING: cannot process audio fast enough, dropping audio ...\n\n", __func__);
-                    audio.clear();
+                    if (params.use_network) {
+                        audio_net->clear();
+                    } else {
+                        audio_sdl->clear();
+                    }
                     continue;
                 }
 
                 if ((int) pcmf32_new.size() >= n_samples_step) {
-                    audio.clear();
+                    if (params.use_network) {
+                        audio_net->clear();
+                    } else {
+                        audio_sdl->clear();
+                    }
                     break;
                 }
 
@@ -297,10 +472,18 @@ int main(int argc, char ** argv) {
                 continue;
             }
 
-            audio.get(2000, pcmf32_new);
+            if (params.use_network) {
+                audio_net->get(2000, pcmf32_new);
+            } else {
+                audio_sdl->get(2000, pcmf32_new);
+            }
 
             if (::vad_simple(pcmf32_new, WHISPER_SAMPLE_RATE, 1000, params.vad_thold, params.freq_thold, false)) {
-                audio.get(params.length_ms, pcmf32);
+                if (params.use_network) {
+                    audio_net->get(params.length_ms, pcmf32);
+                } else {
+                    audio_sdl->get(params.length_ms, pcmf32);
+                }
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -426,7 +609,13 @@ int main(int argc, char ** argv) {
         }
     }
 
-    audio.pause();
+    if (params.use_network) {
+        audio_net->pause();
+        delete audio_net;
+    } else {
+        audio_sdl->pause();
+        delete audio_sdl;
+    }
 
     whisper_print_timings(ctx);
     whisper_free(ctx);
